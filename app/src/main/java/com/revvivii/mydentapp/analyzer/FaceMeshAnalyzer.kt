@@ -60,7 +60,17 @@ class FaceMeshAnalyzer(
         const val MAX_TILT_PX        = 40f
         const val MIN_OPEN_MM        = 8
         const val OVAL_MARGIN        = 0.20f
-        const val DENTAL_OFFSET_MM   = 2
+        // Antes era 2mm fijo. El grosor labial real varía 2-6mm (ver README),
+        // así que 2mm sub-corregía sistemáticamente a la mayoría de pacientes.
+        // 4mm es el punto medio del rango documentado — sigue siendo una
+        // aproximación, pero menos sesgada hacia el extremo bajo.
+        const val DENTAL_OFFSET_MM   = 4
+
+        // ── Suavizado temporal (reduce jitter frame-a-frame) ─────────
+        // Cuántos frames se promedian (mediana) antes de convertir la
+        // distancia labio-labio a milímetros. Ver README sección
+        // "Suavizado de la medición" para el porqué.
+        const val SMOOTHING_WINDOW_SIZE = 5
 
         // ── Parámetros de detección automática de pico ──────────────
         // Cuántos frames consecutivos de DESCENSO se necesitan para
@@ -85,6 +95,11 @@ class FaceMeshAnalyzer(
     private var lastPeakResult: MeasurementResult? = null
     private var frameCount = 0
 
+    // Ventana deslizante de las últimas N distancias labio-labio en px,
+    // sin convertir a mm todavía. Se usa la MEDIANA (no el promedio) porque
+    // es más robusta a un frame suelto con detección mala del landmark.
+    private val openingPxWindow = ArrayDeque<Float>()
+
     // ── Estado de la medición automática ────────────────────────────
     private var isMeasuring = false
     private var bestResultSoFar: MeasurementResult? = null
@@ -100,6 +115,7 @@ class FaceMeshAnalyzer(
         bestOpeningSoFar = 0
         descentFrameCount = 0
         currentTrajectory.clear()
+        openingPxWindow.clear()
     }
 
     /** Llamar al descongelar / reiniciar manualmente */
@@ -109,6 +125,7 @@ class FaceMeshAnalyzer(
         bestOpeningSoFar = 0
         descentFrameCount = 0
         hasPeakBeenAutoCaptured = false
+        openingPxWindow.clear()
     }
 
     @androidx.camera.core.ExperimentalGetImage
@@ -196,7 +213,8 @@ class FaceMeshAnalyzer(
                 // ── 4. Apertura ──────────────────────────────────────────
                 // Sin límite superior artificial — cualquier distancia que
                 // ML Kit detecte entre los puntos 13 y 14 se convierte a mm.
-                val openingPx = distance2D(upperLip, lowerLip)
+                val rawOpeningPx = distance2D(upperLip, lowerLip)
+                val openingPx = smoothedOpeningPx(rawOpeningPx)
                 val baseOpeningMm = (openingPx * mmPerPx).toInt()
                 val openingMm = if (baseOpeningMm > MIN_OPEN_MM) baseOpeningMm + DENTAL_OFFSET_MM else baseOpeningMm
 
@@ -332,9 +350,25 @@ class FaceMeshAnalyzer(
         return crossings
     }
 
+    /**
+     * Suaviza la distancia labio-labio (en px) usando la mediana de los
+     * últimos SMOOTHING_WINDOW_SIZE frames. Esto reduce el "salto" del
+     * número en pantalla causado por jitter del detector, sin introducir
+     * el retraso (lag) que tendría un promedio simple ante un cambio
+     * real y rápido de apertura.
+     */
+    private fun smoothedOpeningPx(newValue: Float): Float {
+        if (openingPxWindow.size >= SMOOTHING_WINDOW_SIZE) {
+            openingPxWindow.removeFirst()
+        }
+        openingPxWindow.addLast(newValue)
+        return openingPxWindow.sorted()[openingPxWindow.size / 2]
+    }
+
     private fun resetTrajectory() {
         currentTrajectory.clear()
         lastPeakResult = null
+        openingPxWindow.clear()
     }
 
     private fun isInsideOval(px: Float, py: Float, cx: Float, cy: Float, a: Float, b: Float): Boolean {

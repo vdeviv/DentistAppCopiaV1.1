@@ -131,6 +131,22 @@ El IPD promedio en adultos es **63 mm** (rango poblacional: 50–75 mm). Este va
 
 **¿Por qué el óvalo ayuda a reducir el error?** Al forzar que la cara siempre ocupe la misma fracción de pantalla, el IPD en píxeles es similar para todos los pacientes, haciendo la escala mm/px más consistente entre mediciones.
 
+### Suavizado de la medición (filtro de mediana)
+
+**Problema:** el detector de landmarks (`#13`/`#14`) tiene jitter natural de un frame a otro, incluso con la boca perfectamente quieta. Antes, cada frame convertía su distancia labio-labio a mm de forma independiente, así que el número en pantalla "saltaba" aunque el paciente no se moviera.
+
+**Solución:** antes de convertir la distancia a milímetros, se guarda una ventana deslizante de los últimos `SMOOTHING_WINDOW_SIZE = 5` frames (distancia en px, sin convertir) y se usa la **mediana** de esa ventana, no el valor crudo del frame actual.
+
+```
+ventana = [últimos 5 valores de distancia labio-labio en px]
+distancia_suavizada_px = mediana(ventana)
+apertura_mm = distancia_suavizada_px × mm_por_px
+```
+
+Se eligió la mediana en vez de un promedio simple porque es más robusta ante un solo frame con detección defectuosa (ej. un landmark que "brinca" por un instante) sin introducir tanto retraso (lag) como para no captar un cambio real y rápido de apertura durante la fase de subida.
+
+La ventana se reinicia (`openingPxWindow.clear()`) cada vez que se pierde la cara, se inicia una nueva medición (`startMeasuring()`) o se detiene (`stopMeasuring()`), para que datos de una sesión no contaminen la siguiente.
+
 ### 5. Cálculo de desviación mandibular
 
 ```
@@ -176,7 +192,9 @@ El `FaceGuideOverlay` dibuja sobre el preview de la cámara en tiempo real:
 
 **Error de medición por IPD variable:** El mayor factor de error es que el IPD real de la persona puede diferir del promedio de 63 mm. Una persona con IPD de 70 mm tendrá una subestimación de ~10%. Para uso clínico de diagnóstico preciso, se recomienda complementar con medición física.
 
-**Apertura entre labios vs. entre dientes:** La app mide la separación entre los puntos interiores de los labios (`#13` y `#14`), no entre los bordes de los incisivos como en la medición clínica estándar. La diferencia es el grosor labial (típicamente 2–6 mm). La app aplica un offset de +2 mm para aproximar la distancia interincisal cuando la apertura supera los 8 mm.
+**Apertura entre labios vs. entre dientes:** La app mide la separación entre los puntos interiores de los labios (`#13` y `#14`), no entre los bordes de los incisivos como en la medición clínica estándar. Esto es una limitación de ML Kit Face Mesh en sí: el modelo (basado en MediaPipe, 468 puntos) solo modela la superficie de piel/mucosa facial, no dientes — no existe ningún landmark que corresponda al borde incisal, así que no es posible apuntar directamente a los dientes con esta librería.
+
+Para aproximar la distancia interincisal, la app aplica un offset fijo (`DENTAL_OFFSET_MM`) a la medición labio-labio cuando la apertura supera los 8 mm. El grosor labial real varía de **2 a 6 mm** entre personas, así que cualquier valor fijo es una simplificación. Se usa **4 mm** (el punto medio del rango) en vez de 2 mm, ya que un valor cercano al extremo bajo del rango sub-corregía sistemáticamente a la mayoría de los pacientes (aquellos con labios de grosor promedio o grueso). Sigue sin ser exacto por paciente — solo reduce el sesgo promedio.
 
 **Rotación de cabeza (yaw):** La validación de inclinación (roll) funciona bien, pero no se detecta rotación horizontal (yaw). Si el paciente gira ligeramente la cabeza de perfil, la medición pierde precisión.
 
